@@ -147,7 +147,7 @@ const MIME: Record<string, string> = {
 type EmailAtt = { name: string; contentType: string; bytes: Buffer; inlineId?: string };
 type FsAtt = { mapValue?: { fields?: { url?: { stringValue?: string }; name?: { stringValue?: string } } } };
 
-async function loadEventAttachments(idToken: string, eventId: string): Promise<{ atts: EmailAtt[]; skipped: string[] }> {
+async function loadEventAttachments(idToken: string, eventId: string, occDate = ""): Promise<{ atts: EmailAtt[]; skipped: string[] }> {
   const atts: EmailAtt[] = [];
   const skipped: string[] = [];
   const docRes = await fetch(
@@ -155,8 +155,17 @@ async function loadEventAttachments(idToken: string, eventId: string): Promise<{
     { headers: { Authorization: `Bearer ${idToken}` } },
   );
   if (!docRes.ok) return { atts, skipped: ["attachments (could not be read)"] };
-  const doc = (await docRes.json()) as { fields?: { attachments?: { arrayValue?: { values?: FsAtt[] } } } };
-  const list = (doc.fields?.attachments?.arrayValue?.values || []).slice(0, 10);
+  type FsList = { arrayValue?: { values?: FsAtt[] } };
+  const doc = (await docRes.json()) as {
+    fields?: { attachments?: FsList; repeat?: { stringValue?: string }; occurrenceAttachments?: { mapValue?: { fields?: Record<string, FsList> } } };
+  };
+  // Series-wide files, plus — for a repeating event — the files added to this one date only (never another date's)
+  const series = doc.fields?.attachments?.arrayValue?.values || [];
+  const only =
+    occDate && doc.fields?.repeat?.stringValue
+      ? doc.fields?.occurrenceAttachments?.mapValue?.fields?.["d" + occDate.replace(/-/g, "")]?.arrayValue?.values || []
+      : [];
+  const list = [...series, ...only].slice(0, 10);
 
   const files = await Promise.all(
     list.map(async (a, i) => {
@@ -339,13 +348,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   // Single-event emails: attach the event's files (read from the event document, not from the request)
   const eventId = typeof body.eventId === "string" && /^[A-Za-z0-9]{10,40}$/.test(body.eventId) ? body.eventId : "";
+  const occDate = typeof body.occDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.occDate) ? body.occDate : "";
 
   try {
     let atts: EmailAtt[] = [];
     let skipped: string[] = [];
     if (eventId) {
       try {
-        ({ atts, skipped } = await loadEventAttachments(idToken, eventId));
+        ({ atts, skipped } = await loadEventAttachments(idToken, eventId, occDate));
       } catch (error) {
         console.error("Attachment load error:", error);
         skipped = ["attachments (could not be loaded)"];

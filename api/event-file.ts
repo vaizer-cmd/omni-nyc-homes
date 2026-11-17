@@ -38,7 +38,10 @@ function isRateLimited(key: string): boolean {
 }
 
 type FsStr = { stringValue?: string };
-type FsDoc = { fields?: { attachments?: { arrayValue?: { values?: { mapValue?: { fields?: { url?: FsStr; name?: FsStr } } }[] } } } };
+type FsAtt = { mapValue?: { fields?: { url?: FsStr; name?: FsStr } } };
+type FsList = { arrayValue?: { values?: FsAtt[] } };
+// A repeating event is one record: `attachments` = files for every date, `occurrenceAttachments.d<YYYYMMDD>` = files for that date only
+type FsDoc = { fields?: { attachments?: FsList; repeat?: FsStr; occurrenceAttachments?: { mapValue?: { fields?: Record<string, FsList> } } } };
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   const origin = (req.headers.origin as string) || "";
@@ -54,11 +57,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (!ALLOWED_ORIGINS.includes(origin)) return res.status(403).json({ error: "Forbidden" });
 
   const body = req.body && typeof req.body === "object" ? req.body : {};
-  const { idToken, eventId, index, offset } = body as Record<string, unknown>;
+  const { idToken, eventId, index, offset, date } = body as Record<string, unknown>;
 
   if (typeof idToken !== "string" || idToken.length > 4000) return res.status(401).json({ error: "Not signed in" });
   if (typeof eventId !== "string" || !/^[A-Za-z0-9]{10,40}$/.test(eventId)) return res.status(400).json({ error: "Invalid event" });
   if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index > 49) return res.status(400).json({ error: "Invalid file index" });
+  if (date !== undefined && (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date))) return res.status(400).json({ error: "Invalid date" });
   if (offset !== undefined && (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0 || offset > MAX_PDF_TOTAL)) {
     return res.status(400).json({ error: "Invalid offset" });
   }
@@ -82,7 +86,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (!docRes.ok) return res.status(403).json({ error: "Not allowed to view this event" });
 
     const doc = (await docRes.json()) as FsDoc;
-    const f = doc.fields?.attachments?.arrayValue?.values?.[index]?.mapValue?.fields;
+    // The file list the app showed: series-wide files first, then (for a repeating event) the files of that one date
+    const series = doc.fields?.attachments?.arrayValue?.values || [];
+    const only = date && doc.fields?.repeat?.stringValue
+      ? doc.fields?.occurrenceAttachments?.mapValue?.fields?.["d" + date.replace(/-/g, "")]?.arrayValue?.values || []
+      : [];
+    const f = [...series, ...only][index]?.mapValue?.fields;
     const url = f?.url?.stringValue;
     const name = f?.name?.stringValue || "";
     if (!url) return res.status(404).json({ error: "File not found" });
