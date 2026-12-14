@@ -130,11 +130,13 @@ function parseItems(raw: unknown): Item[] | null {
   return items;
 }
 
-// ── Event attachments (single-event emails) ────────────────────────────────
-// The files are read server-side from the event document (read with the caller's own token) and attached to the
-// email: images are resized and shown inline, PDFs / Word / Excel are attached as they are.
-const STORAGE_PREFIX = `https://firebasestorage.googleapis.com/v0/b/${FIREBASE_PROJECT_ID}.firebasestorage.app/o/scheduleEvents%2F`;
-const MAX_ATTACH_TOTAL = 2.6 * 1024 * 1024; // raw bytes — base64 + body must stay under Graph's ~4 MB request limit
+// ── Original files (single event or work order emails) ─────────────────────
+// The files are read server-side from the event / work-order document (read with the caller's own token) and
+// attached to the email: images are resized and shown inline, PDFs / Word / Excel are attached as they are.
+const storagePrefix = (folder: string) => `https://firebasestorage.googleapis.com/v0/b/${FIREBASE_PROJECT_ID}.firebasestorage.app/o/${folder}%2F`;
+// raw bytes of ALL attachments together — base64 + body must stay under Graph's ~4 MB request limit
+const MAX_ATTACH_TOTAL = 2.6 * 1024 * 1024;
+const MAX_WITH_PDF_TOTAL = 2.8 * 1024 * 1024; // the app's PDF plus the original files
 const MAX_SOURCE_BYTES = 30 * 1024 * 1024;
 const MIME: Record<string, string> = {
   pdf: "application/pdf",
@@ -147,11 +149,20 @@ const MIME: Record<string, string> = {
 type EmailAtt = { name: string; contentType: string; bytes: Buffer; inlineId?: string };
 type FsAtt = { mapValue?: { fields?: { url?: { stringValue?: string }; name?: { stringValue?: string } } } };
 
-async function loadEventAttachments(idToken: string, eventId: string, occDate = ""): Promise<{ atts: EmailAtt[]; skipped: string[] }> {
+// `inPdf`: names of files the app's PDF already shows completely — pictures among them are not attached again, and
+// leaving another of them out for size is not worth reporting. `budget`: bytes left for the original files.
+async function loadFileAttachments(
+  idToken: string,
+  folder: "scheduleEvents" | "workOrders",
+  docId: string,
+  occDate = "",
+  inPdf: Set<string> = new Set(),
+  budget = MAX_ATTACH_TOTAL,
+): Promise<{ atts: EmailAtt[]; skipped: string[] }> {
   const atts: EmailAtt[] = [];
   const skipped: string[] = [];
   const docRes = await fetch(
-    `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/scheduleEvents/${eventId}`,
+    `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/${folder}/${docId}`,
     { headers: { Authorization: `Bearer ${idToken}` } },
   );
   if (!docRes.ok) return { atts, skipped: ["attachments (could not be read)"] };
@@ -172,7 +183,8 @@ async function loadEventAttachments(idToken: string, eventId: string, occDate = 
       const f = a.mapValue?.fields;
       const url = f?.url?.stringValue || "";
       const name = (f?.name?.stringValue || `file-${i + 1}`).slice(0, 120);
-      if (!url.startsWith(STORAGE_PREFIX)) return { name, bytes: null as Buffer | null, why: "unsupported location" };
+      if (inPdf.has(name) && /\.(png|jpe?g|gif|webp)$/i.test(name)) return { name, bytes: null as Buffer | null, why: "" };
+      if (!url.startsWith(storagePrefix(folder))) return { name, bytes: null as Buffer | null, why: "unsupported location" };
       try {
         const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
         if (!r.ok) return { name, bytes: null, why: "could not be loaded" };
@@ -187,7 +199,7 @@ async function loadEventAttachments(idToken: string, eventId: string, occDate = 
   const prepared: EmailAtt[] = [];
   for (const file of files) {
     if (!file.bytes) {
-      skipped.push(`${file.name} (${file.why})`);
+      if (file.why) skipped.push(`${file.name} (${file.why})`); // no reason = already visible inside the PDF
       continue;
     }
     const ext = (file.name.split(".").pop() || "").toLowerCase();
@@ -213,8 +225,8 @@ async function loadEventAttachments(idToken: string, eventId: string, occDate = 
   let total = 0;
   let n = 0;
   for (const a of prepared) {
-    if (total + a.bytes.length > MAX_ATTACH_TOTAL) {
-      skipped.push(`${a.name} (too large to attach)`);
+    if (total + a.bytes.length > budget) {
+      if (!inPdf.has(a.name)) skipped.push(`${a.name} (too large to attach)`);
       continue;
     }
     total += a.bytes.length;
@@ -346,16 +358,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   // The licensed Microsoft 365 mailbox that sends (info@omnipropm.com).
   const mailbox = process.env.NAMECHEAP_EMAIL;
 
-  // Single-event emails: attach the event's files (read from the event document, not from the request)
-  const eventId = typeof body.eventId === "string" && /^[A-Za-z0-9]{10,40}$/.test(body.eventId) ? body.eventId : "";
+  // Single-event / work-order emails: attach the original files (read from the document, not from the request)
+  const docIdOf = (v: unknown) => (typeof v === "string" && /^[A-Za-z0-9]{10,40}$/.test(v) ? v : "");
+  const eventId = docIdOf(body.eventId);
+  const woId = docIdOf(body.woId);
+  const inPdf = new Set(pdfAtt && Array.isArray(body.inPdf) ? body.inPdf.slice(0, 20).map((n) => str(n, 120)) : []);
   const occDate = typeof body.occDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.occDate) ? body.occDate : "";
 
   try {
     let atts: EmailAtt[] = [];
     let skipped: string[] = [];
-    if (eventId) {
+    if (eventId || woId) {
+      const budget = pdfAtt ? Math.max(0, MAX_WITH_PDF_TOTAL - pdfAtt.bytes.length) : MAX_ATTACH_TOTAL;
       try {
-        ({ atts, skipped } = await loadEventAttachments(idToken, eventId, occDate));
+        ({ atts, skipped } = eventId
+          ? await loadFileAttachments(idToken, "scheduleEvents", eventId, occDate, inPdf, budget)
+          : await loadFileAttachments(idToken, "workOrders", woId, "", inPdf, budget));
       } catch (error) {
         console.error("Attachment load error:", error);
         skipped = ["attachments (could not be loaded)"];

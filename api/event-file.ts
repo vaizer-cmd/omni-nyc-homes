@@ -1,18 +1,18 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import sharp from "sharp";
 
-// Returns ONE attachment of a schedule event (inspection / scheduled work) to the Firebase work-order app,
-// so it can put the actual file into the event's printout / PDF. Images come back as an upright, resized JPEG;
+// Returns ONE attached file of a schedule event (inspection / scheduled work) or of a work order to the Firebase
+// work-order app, so it can put the actual file into the printout / PDF. Images come back as an upright, resized JPEG;
 // PDFs come back unchanged (up to the 4.5 MB response limit). The browser can't download Storage files itself
 // (the bucket has no CORS rules), so this endpoint fetches them server-side.
 //
-// Safe by construction (same design as /api/wo-photo): the caller sends only {eventId, index} plus their Firebase
-// ID token. The event document is read from Firestore REST *with the caller's own token* (security rules decide
+// Safe by construction (same design as /api/wo-photo): the caller sends only {eventId or woId, index} plus their
+// Firebase ID token. The document is read from Firestore REST *with the caller's own token* (security rules decide
 // whether they may read it), and the file URL comes from that document — never from the request — and must point
-// at this project's Storage bucket under scheduleEvents/.
+// at this project's Storage bucket under scheduleEvents/ (or workOrders/).
 
 const FIREBASE_PROJECT_ID = "omni-management-81ded";
-const STORAGE_PREFIX = `https://firebasestorage.googleapis.com/v0/b/${FIREBASE_PROJECT_ID}.firebasestorage.app/o/scheduleEvents%2F`;
+const storagePrefix = (folder: string) => `https://firebasestorage.googleapis.com/v0/b/${FIREBASE_PROJECT_ID}.firebasestorage.app/o/${folder}%2F`;
 const ALLOWED_ORIGINS = [
   "https://omni-management-81ded.web.app",
   "https://omni-management-81ded.firebaseapp.com",
@@ -57,10 +57,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (!ALLOWED_ORIGINS.includes(origin)) return res.status(403).json({ error: "Forbidden" });
 
   const body = req.body && typeof req.body === "object" ? req.body : {};
-  const { idToken, eventId, index, offset, date } = body as Record<string, unknown>;
+  const { idToken, eventId, woId, index, offset, date } = body as Record<string, unknown>;
 
   if (typeof idToken !== "string" || idToken.length > 4000) return res.status(401).json({ error: "Not signed in" });
-  if (typeof eventId !== "string" || !/^[A-Za-z0-9]{10,40}$/.test(eventId)) return res.status(400).json({ error: "Invalid event" });
+  const folder = woId !== undefined ? "workOrders" : "scheduleEvents";
+  const docId = woId !== undefined ? woId : eventId;
+  if (typeof docId !== "string" || !/^[A-Za-z0-9]{10,40}$/.test(docId)) return res.status(400).json({ error: "Invalid record" });
   if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index > 49) return res.status(400).json({ error: "Invalid file index" });
   if (date !== undefined && (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date))) return res.status(400).json({ error: "Invalid date" });
   if (offset !== undefined && (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0 || offset > MAX_PDF_TOTAL)) {
@@ -79,11 +81,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   try {
     const docRes = await fetch(
-      `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/scheduleEvents/${eventId}`,
+      `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/${folder}/${docId}`,
       { headers: { Authorization: `Bearer ${idToken}` } },
     );
-    if (docRes.status === 404) return res.status(404).json({ error: "Event not found" });
-    if (!docRes.ok) return res.status(403).json({ error: "Not allowed to view this event" });
+    if (docRes.status === 404) return res.status(404).json({ error: "Record not found" });
+    if (!docRes.ok) return res.status(403).json({ error: "Not allowed to view this record" });
 
     const doc = (await docRes.json()) as FsDoc;
     // The file list the app showed: series-wide files first, then (for a repeating event) the files of that one date
@@ -95,7 +97,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const url = f?.url?.stringValue;
     const name = f?.name?.stringValue || "";
     if (!url) return res.status(404).json({ error: "File not found" });
-    if (!url.startsWith(STORAGE_PREFIX)) return res.status(400).json({ error: "Unsupported file location" });
+    if (!url.startsWith(storagePrefix(folder))) return res.status(400).json({ error: "Unsupported file location" });
 
     const isImage = /\.(png|jpe?g|gif|webp)$/i.test(name);
     const isPdf = /\.pdf$/i.test(name);
