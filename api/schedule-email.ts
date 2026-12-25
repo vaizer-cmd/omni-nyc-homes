@@ -90,7 +90,7 @@ async function getGraphToken(): Promise<string> {
 
 type Item = { date: string; time: string; label: string; desc: string; loc: string; type: string };
 
-const TYPE_LABELS: Record<string, string> = { wo: "Work Order", inspection: "Inspection" };
+const TYPE_LABELS: Record<string, string> = { wo: "Work Order", bt: "Bed Turnover", inspection: "Inspection" };
 const typeLabel = (t: string) => TYPE_LABELS[t] || "Scheduled Work";
 
 function fmtTime(t: string): string {
